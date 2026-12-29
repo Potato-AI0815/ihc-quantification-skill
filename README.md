@@ -140,6 +140,15 @@ cd ihc-quantification-skill
 ### 2. Environment Setup (R & Python)
 ```bash
 # Install required R packages (EBImage, data.table, ggplot2, ragg, svglite, tiff)
+
+## DAB 定量更新（未单独发版）
+
+先按标记物定位确定评分区域，按阴性对照和批次预设主阈值。核对分割、背景与阳性掩膜。区域表和独立单位汇总表保留检出的细胞总数 `n_cells`，另列各区域有效评分细胞数 `n_cells_<domain>_valid`。跨视野汇总 H-score 和阳性率时使用对应的有效数。无可测面积或无有效评分记缺失，有面积且无阳性像素才记 0%。
+
+每份清单只用一种图像类型。传统 DAB 可省略 modality 列，整列空白会提示并按传统 DAB 处理。部分缺失、混合、重复或未知类型均会停止。Windows 可用 -RscriptPath 显式指定 R 入口。
+
+逐图复核 `source_data/ihc_threshold_sensitivity.csv`，在相同掩膜下对全部 DAB 阈值同步乘以 0.9、1、1.1。该范围仅用于敏感性检查。主结果用原阈值，禁止按组间差异择优。执行 `Rscript tests/test_domain_guards.R` 可做离线数值回归。
+
 Rscript scripts/install_dependencies.R --lib=Rlib
 ```
 

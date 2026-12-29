@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- DAB only. Report per-domain scoring denominators, preserve missing area fractions and expose fixed-mask threshold sensitivity. Reject invalid DAB cutoffs and repeated condition labels. Mark paired comparisons beyond the exact enumeration range as untested.
+
+
 ## 2.3.2 — 2026-09-01
 
 - Scientific-contract hotfix for the IF modality.

@@ -56,6 +56,18 @@ for (tbl_rel in tables_to_check) {
   dt_base <- fread(base_path)
   dt_curr <- fread(curr_path)
 
+  # Check the four new columns before comparing *all* legacy columns in order.
+  if (basename(tbl_rel) %in% c("ihc_region_summary.csv", "ihc_biological_unit_summary.csv")) {
+    valid_cols <- paste0("n_cells_", c("selected", "nuclear", "cytoplasm", "whole_cell"), "_valid")
+    stopifnot(all(valid_cols %in% names(dt_curr)))
+    for (col in valid_cols) {
+      n_valid <- dt_curr[[col]]
+      stopifnot(all(is.finite(n_valid)), all(n_valid == floor(n_valid)),
+                all(n_valid >= 0), all(n_valid <= dt_curr$n_cells))
+    }
+    dt_curr[, (valid_cols) := NULL]
+  }
+
   if (!identical(dim(dt_base), dim(dt_curr))) {
     cat(sprintf("FAIL: Dimensions differ in %s (Baseline: %s, Current: %s)\n",
                 tbl_rel, paste(dim(dt_base), collapse = "x"), paste(dim(dt_curr), collapse = "x")))
@@ -75,6 +87,10 @@ for (tbl_rel in tables_to_check) {
     if (is.numeric(dt_base[[col]])) {
       v_base <- dt_base[[col]]
       v_curr <- dt_curr[[col]]
+      if (!identical(is.na(v_base), is.na(v_curr)) ||
+          !identical(is.finite(v_base), is.finite(v_curr))) {
+        stop("Missing or non-finite positions changed in ", tbl_rel, " column ", col)
+      }
       diffs <- abs(v_base - v_curr)
       diffs <- diffs[!is.na(diffs)]
       if (length(diffs)) {

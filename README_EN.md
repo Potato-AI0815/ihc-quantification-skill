@@ -140,6 +140,19 @@ cd ihc-quantification-skill
 ### 2. Environment Setup (R & Python)
 ```bash
 # Install required R packages (EBImage, data.table, ggplot2, ragg, svglite, tiff)
+
+## DAB analysis update (unreleased)
+
+Count every segmented cell in `n_cells`. For H-scores and positive-cell fractions, use the valid denominator for the selected, nuclear, cytoplasmic or whole-cell domain. The region and biological-unit tables expose these counts as `n_cells_<domain>_valid`. Pool fields using the relevant counts. An unmeasurable area or score is missing, including after pooling. A measured region with no positive pixels has a positive fraction of zero.
+
+Review `source_data/ihc_threshold_sensitivity.csv` for each GLOBAL image. The default ratios 0.9, 1 and 1.1 multiply the three DAB cutoffs on unchanged masks. This is a sensitivity check. Prespecify the primary thresholds using controls and batch review. Keep the 1.0 estimates for the primary analysis and never select a ratio by group separation. Inspect segmentation and threshold masks before interpreting results. Low counts and failed segmentation require manual review.
+
+The intensity classes follow the [QuPath H-score definition](https://qupath.readthedocs.io/en/stable/docs/concepts/classifications.html). Choose a measurement compartment consistent with localization and review the [QuPath cell detection tutorial](https://github.com/qupath/qupath-docs/blob/main/docs/tutorials/cell_detection.md). The ratio grid is a local diagnostic choice. It is not a validated clinical cutoff.
+
+Use one modality per manifest. Either omit the modality column for legacy DAB data or label all rows consistently. A completely blank column is treated as legacy DAB with a notice. The router rejects partial, mixed, unknown and duplicate modality declarations. On Windows, the launcher accepts an explicit -RscriptPath argument when Rscript is outside PATH.
+
+Run `Rscript tests/test_domain_guards.R` from the package root for the numeric regression suite.
+
 Rscript scripts/install_dependencies.R --lib=Rlib
 ```
 

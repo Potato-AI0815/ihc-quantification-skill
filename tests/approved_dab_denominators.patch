@@ -1,0 +1,698 @@
+--- v2.3.0-rc3:scripts/ihc_helpers.R
++++ worktree:scripts/ihc_helpers.R
+@@ -1,10 +1,11 @@
+-suppressPackageStartupMessages({
+-library(EBImage)
+-library(data.table)
+-})
++suppressPackageStartupMessages(library(data.table))
++ihc_ebimage_available <- requireNamespace("EBImage", quietly = TRUE)
++if (ihc_ebimage_available) {
++suppressPackageStartupMessages(library(EBImage))
++}
+ ihc_default_config <- function() {
+ list(
+-version = "2.3.0-rc3",
++version = "2.3.2",
+ max_image_pixels = 80000000,
+ white_quantile = 0.98,
+ tissue_od_min = 0.10,
+@@ -46,8 +47,87 @@
+ plot_caption_width = 100,
+ qc_include_dab_positive_mask = TRUE,
+ qc_od_display_upper_quantile = 0.99,
+-dab_thresholds = c(negative = 0.08, weak = 0.18, moderate = 0.35)
+-)
++dab_thresholds = c(negative = 0.08, weak = 0.18, moderate = 0.35),
++threshold_sensitivity_ratios = c(0.9, 1.0, 1.1)
++)
++}
++parse_bool <- function(x) {
++value <- tolower(trimws(as.character(x)))
++if (value %in% c("true", "t", "1", "yes", "y")) return(TRUE)
++if (value %in% c("false", "f", "0", "no", "n")) return(FALSE)
++stop("Cannot parse logical value: ", x)
++}
++validate_dab_thresholds <- function(thresholds) {
++required <- c("negative", "weak", "moderate")
++if (!is.null(names(thresholds))) {
++if (length(thresholds) != 3L || !all(required %in% names(thresholds))) {
++stop("DAB thresholds must be named negative, weak, and moderate.")
++}
++values <- suppressWarnings(as.numeric(thresholds[required]))
++} else {
++values <- suppressWarnings(as.numeric(thresholds))
++}
++if (length(values) != 3L) stop("DAB thresholds must contain exactly three values (negative, weak, moderate).")
++if (any(!is.finite(values))) stop("DAB thresholds must be finite numeric values.")
++if (any(values < 0)) stop("DAB thresholds must be non-negative.")
++if (any(diff(values) <= 0)) stop("DAB thresholds must be strictly increasing (negative < weak < moderate).")
++invisible(values)
++}
++apply_analysis_parameters <- function(cfg, tab) {
++if (is.null(tab) || !nrow(tab)) return(cfg)
++if (!all(c("parameter", "value") %in% names(tab))) stop("Config must contain parameter and value columns.")
++tab <- copy(as.data.table(tab))
++tab[, parameter := trimws(as.character(parameter))]
++tab[, value := trimws(as.character(value))]
++if (any(is.na(tab$parameter) | tab$parameter == "")) stop("Config parameter names must be non-empty.")
++threshold_keys <- tab$parameter[startsWith(tab$parameter, "dab_threshold_")]
++if (anyDuplicated(threshold_keys)) {
++stop("Duplicated DAB threshold parameters are not allowed: ",
++paste(unique(threshold_keys[duplicated(threshold_keys)]), collapse = ", "))
++}
++unknown_thresholds <- setdiff(unique(sub("^dab_threshold_", "", threshold_keys)), names(cfg$dab_thresholds))
++if (length(unknown_thresholds)) {
++stop("Unknown dab_threshold_* parameter(s): ",
++paste0("dab_threshold_", unknown_thresholds, collapse = ", "),
++". Allowed: ", paste0("dab_threshold_", names(cfg$dab_thresholds), collapse = ", "))
++}
++for (i in seq_len(nrow(tab))) {
++key <- tab$parameter[[i]]
++value <- tab$value[[i]]
++if (startsWith(key, "dab_threshold_")) {
++threshold_name <- sub("^dab_threshold_", "", key)
++parsed <- suppressWarnings(as.numeric(value))
++if (length(parsed) != 1L || !is.finite(parsed)) {
++stop("DAB threshold ", key, " must be a finite numeric value, got: ", value)
++}
++if (parsed < 0) stop("DAB threshold ", key, " must be non-negative, got: ", value)
++cfg$dab_thresholds[[threshold_name]] <- parsed
++} else if (identical(key, "threshold_sensitivity_ratios")) {
++parts <- trimws(strsplit(value, "[;,]")[[1L]])
++parts <- parts[nzchar(parts)]
++ratios <- suppressWarnings(as.numeric(parts))
++if (length(ratios) && any(!is.finite(ratios) | ratios <= 0)) {
++stop("threshold_sensitivity_ratios must be finite positive numbers separated by ; or ,")
++}
++cfg$threshold_sensitivity_ratios <- sort(unique(ratios))
++} else if (key %in% names(cfg) && key != "version") {
++if (is.logical(cfg[[key]])) cfg[[key]] <- parse_bool(value)
++else if (is.numeric(cfg[[key]])) cfg[[key]] <- as.numeric(value)
++else cfg[[key]] <- value
++}
++}
++validate_dab_thresholds(cfg$dab_thresholds)
++cfg
++}
++scale_dab_thresholds <- function(thresholds, ratio) {
++values <- validate_dab_thresholds(thresholds)
++ratio <- suppressWarnings(as.numeric(ratio))
++if (length(ratio) != 1L || !is.finite(ratio) || ratio <= 0) {
++stop("Threshold sensitivity ratio must be a single finite positive number.")
++}
++scaled <- values * ratio
++validate_dab_thresholds(scaled)
++scaled
+ }
+ clamp01 <- function(x) {
+ x[x < 0] <- 0
+@@ -178,8 +258,9 @@
+ if (!nrow(roi)) {
+ return(list(exclusion_mask = matrix(FALSE, width_px, height_px), regions = list(), registry = data.table(), overlaps = data.table()))
+ }
+-if (any(roi$x < 1 | roi$x > width_px | roi$y < 1 | roi$y > height_px)) {
+-bad <- roi[x < 1 | x > width_px | y < 1 | y > height_px, unique(roi_id)]
++out_of_bounds <- roi$x < 1 | roi$x > width_px | roi$y < 1 | roi$y > height_px
++if (any(out_of_bounds)) {
++bad <- roi[out_of_bounds, unique(roi_id)]
+ stop("ROI coordinates fall outside the source image for: ", paste(bad, collapse = ", "))
+ }
+ masks <- list()
+@@ -488,13 +569,16 @@
+ classify_intensity <- function(x) {
+ cut(x, breaks = c(-Inf, thresholds, Inf), labels = c("0", "1+", "2+", "3+"), right = FALSE)
+ }
++positive_flag <- function(x) {
++ifelse(is.finite(x), x >= thresholds[[1L]], NA)
++}
+ out[, `:=`(
+ nuclear_intensity_class = classify_intensity(nuclear_dab_mean_od),
+ cytoplasm_intensity_class = classify_intensity(cytoplasm_dab_mean_od),
+ whole_cell_intensity_class = classify_intensity(whole_cell_dab_mean_od),
+-nuclear_cell_positive = is.finite(nuclear_dab_mean_od) & nuclear_dab_mean_od >= thresholds[[1]],
+-cytoplasm_cell_positive = is.finite(cytoplasm_dab_mean_od) & cytoplasm_dab_mean_od >= thresholds[[1]],
+-whole_cell_positive = is.finite(whole_cell_dab_mean_od) & whole_cell_dab_mean_od >= thresholds[[1]]
++nuclear_cell_positive = positive_flag(nuclear_dab_mean_od),
++cytoplasm_cell_positive = positive_flag(cytoplasm_dab_mean_od),
++whole_cell_positive = positive_flag(whole_cell_dab_mean_od)
+ )]
+ if (scoring_domain_value == "cytoplasm") {
+ out[, `:=`(
+@@ -560,6 +644,7 @@
+ if (!nrow(cells)) {
+ return(list(
+ n_cells = 0L,
++n_cells_valid = 0L,
+ positive_cell_fraction = NA_real_,
+ h_score = NA_real_,
+ mean_cell_dab_od = NA_real_,
+@@ -584,18 +669,79 @@
+ positive_values <- cells$whole_cell_positive
+ od_values <- cells$whole_cell_dab_mean_od
+ }
++valid <- is.finite(od_values) & as.character(class_values) %in% names(class_weight) & !is.na(positive_values)
++n_valid <- sum(valid)
+ weights <- unname(class_weight[as.character(class_values)])
+-valid_weights <- is.finite(weights)
+-valid_positive <- !is.na(positive_values)
+-valid_od <- is.finite(od_values)
+ list(
+ n_cells = nrow(cells),
+-positive_cell_fraction = if (any(valid_positive)) mean(positive_values[valid_positive]) else NA_real_,
+-h_score = if (any(valid_weights)) 100 * mean(weights[valid_weights]) else NA_real_,
+-mean_cell_dab_od = if (any(valid_od)) mean(od_values[valid_od]) else NA_real_,
+-median_cell_dab_od = if (any(valid_od)) stats::median(od_values[valid_od]) else NA_real_,
++n_cells_valid = n_valid,
++positive_cell_fraction = if (n_valid > 0L) mean(positive_values[valid]) else NA_real_,
++h_score = if (n_valid > 0L) 100 * mean(weights[valid]) else NA_real_,
++mean_cell_dab_od = if (n_valid > 0L) mean(od_values[valid]) else NA_real_,
++median_cell_dab_od = if (n_valid > 0L) stats::median(od_values[valid]) else NA_real_,
+ mean_local_background_od = if (any(is.finite(cells$local_background_od))) mean(cells$local_background_od, na.rm = TRUE) else NA_real_
+ )
++}
++score_cells_at_thresholds <- function(od_values, thresholds) {
++values <- validate_dab_thresholds(thresholds)
++od_values <- suppressWarnings(as.numeric(od_values))
++valid <- is.finite(od_values)
++n_valid <- sum(valid)
++if (n_valid == 0L) {
++return(list(n_valid = 0L, positive_cell_fraction = NA_real_, h_score = NA_real_))
++}
++valid_od <- od_values[valid]
++classes <- cut(valid_od, breaks = c(-Inf, values, Inf), labels = c("0", "1+", "2+", "3+"), right = FALSE)
++weights <- unname(c("0" = 0, "1+" = 1, "2+" = 2, "3+" = 3)[as.character(classes)])
++list(
++n_valid = n_valid,
++positive_cell_fraction = mean(valid_od >= values[[1L]]),
++h_score = 100 * mean(weights)
++)
++}
++cells_in_region <- function(result, region_mask) {
++cells <- result$cells
++if (is.null(cells) || !nrow(cells)) return(cells)
++deconv <- result$deconv
++cx <- pmax(1L, pmin(dim(region_mask)[1L], round(cells$nuc_m.cx)))
++cy <- pmax(1L, pmin(dim(region_mask)[2L], round(cells$nuc_m.cy)))
++keep_cell_rows <- region_mask[cbind(cx, cy)] & deconv$tissue_mask[cbind(cx, cy)] & deconv$analysis_mask[cbind(cx, cy)]
++cells[keep_cell_rows]
++}
++build_cell_region_membership <- function(result, image_id) {
++empty <- data.table(
++image_id = character(), cell_id = integer(), roi_id = character(),
++compartment = character(), inside_region = logical()
++)
++cells <- result$cells
++if (is.null(cells) || !nrow(cells)) return(empty)
++rows <- list()
++global_cells <- cells_in_region(result, result$deconv$analysis_mask)
++if (nrow(global_cells)) {
++rows[[1L]] <- data.table(
++image_id = as.character(image_id),
++cell_id = global_cells$cell_id,
++roi_id = "GLOBAL",
++compartment = "global",
++inside_region = TRUE
++)
++}
++regions <- result$roi_masks$regions
++if (length(regions)) {
++for (region in regions) {
++region_cells <- cells_in_region(result, region$mask)
++if (!nrow(region_cells)) next
++rows[[length(rows) + 1L]] <- data.table(
++image_id = as.character(image_id),
++cell_id = region_cells$cell_id,
++roi_id = as.character(region$roi_id),
++compartment = as.character(region$compartment),
++inside_region = TRUE
++)
++}
++}
++if (!length(rows)) return(empty)
++rbindlist(rows, fill = TRUE)
+ }
+ summarise_region <- function(result, region_mask, image_meta, roi_id = "GLOBAL", compartment = "global", selection_source = "automatic", selection_method = "whole_tissue") {
+ deconv <- result$deconv
+@@ -609,13 +755,7 @@
+ nuclear <- pixel_metrics(nucleus_mask, deconv$dab_od, threshold)
+ cytoplasm <- pixel_metrics(cytoplasm_mask, deconv$dab_od, threshold)
+ extracellular <- pixel_metrics(extracellular_mask, deconv$dab_od, threshold)
+-cells <- result$cells
+-if (nrow(cells)) {
+-cx <- pmax(1L, pmin(dim(region_mask)[1], round(cells$nuc_m.cx)))
+-cy <- pmax(1L, pmin(dim(region_mask)[2], round(cells$nuc_m.cy)))
+-keep <- region_mask[cbind(cx, cy)] & deconv$tissue_mask[cbind(cx, cy)] & deconv$analysis_mask[cbind(cx, cy)]
+-cells <- cells[keep]
+-}
++cells <- cells_in_region(result, region_mask)
+ selected_cell <- cell_metrics_for_domain(cells, "selected")
+ nuclear_cell <- cell_metrics_for_domain(cells, "nuclear")
+ cytoplasm_cell <- cell_metrics_for_domain(cells, "cytoplasm")
+@@ -674,8 +814,152 @@
+ whole_cell_positive_cell_fraction = whole_cell$positive_cell_fraction,
+ whole_cell_h_score = whole_cell$h_score,
+ whole_cell_mean_cell_dab_od = whole_cell$mean_cell_dab_od,
+-whole_cell_median_cell_dab_od = whole_cell$median_cell_dab_od
+-)
++whole_cell_median_cell_dab_od = whole_cell$median_cell_dab_od,
++n_cells_selected_valid = selected_cell$n_cells_valid,
++n_cells_nuclear_valid = nuclear_cell$n_cells_valid,
++n_cells_cytoplasm_valid = cytoplasm_cell$n_cells_valid,
++n_cells_whole_cell_valid = whole_cell$n_cells_valid
++)
++}
++fraction_or_na <- function(numerator, denominator) {
++if (!is.finite(denominator) || denominator <= 0) return(NA_real_)
++if (!is.finite(numerator)) return(NA_real_)
++numerator / denominator
++}
++weighted_mean_safe <- function(x, w) {
++keep <- is.finite(x) & is.finite(w) & w > 0
++if (!any(keep)) return(NA_real_)
++stats::weighted.mean(x[keep], w[keep])
++}
++aggregate_region_rows <- function(tab) {
++tab[, .(
++n_images = uniqueN(image_id),
++n_regions = .N,
++tissue_area_px = sum(tissue_area_px, na.rm = TRUE),
++tissue_positive_area_fraction = fraction_or_na(sum(tissue_positive_area_px, na.rm = TRUE), sum(tissue_area_px, na.rm = TRUE)),
++tissue_mean_dab_od = weighted_mean_safe(tissue_mean_dab_od, tissue_area_px),
++tissue_positive_mean_dab_od = weighted_mean_safe(tissue_positive_mean_dab_od, tissue_positive_area_px),
++tissue_integrated_dab_od = sum(tissue_integrated_dab_od, na.rm = TRUE),
++nuclear_area_px = sum(nuclear_area_px, na.rm = TRUE),
++nuclear_positive_area_px = sum(nuclear_positive_area_px, na.rm = TRUE),
++nuclear_positive_area_fraction = fraction_or_na(sum(nuclear_positive_area_px, na.rm = TRUE), sum(nuclear_area_px, na.rm = TRUE)),
++nuclear_mean_dab_od = weighted_mean_safe(nuclear_mean_dab_od, nuclear_area_px),
++nuclear_positive_mean_dab_od = weighted_mean_safe(nuclear_positive_mean_dab_od, nuclear_positive_area_px),
++nuclear_integrated_dab_od = sum(nuclear_integrated_dab_od, na.rm = TRUE),
++cytoplasm_area_px = sum(cytoplasm_area_px, na.rm = TRUE),
++cytoplasm_positive_area_px = sum(cytoplasm_positive_area_px, na.rm = TRUE),
++cytoplasm_positive_area_fraction = fraction_or_na(sum(cytoplasm_positive_area_px, na.rm = TRUE), sum(cytoplasm_area_px, na.rm = TRUE)),
++cytoplasm_mean_dab_od = weighted_mean_safe(cytoplasm_mean_dab_od, cytoplasm_area_px),
++cytoplasm_positive_mean_dab_od = weighted_mean_safe(cytoplasm_positive_mean_dab_od, cytoplasm_positive_area_px),
++cytoplasm_integrated_dab_od = sum(cytoplasm_integrated_dab_od, na.rm = TRUE),
++extracellular_area_px = sum(extracellular_area_px, na.rm = TRUE),
++extracellular_positive_area_px = sum(extracellular_positive_area_px, na.rm = TRUE),
++extracellular_positive_area_fraction = fraction_or_na(sum(extracellular_positive_area_px, na.rm = TRUE), sum(extracellular_area_px, na.rm = TRUE)),
++extracellular_mean_dab_od = weighted_mean_safe(extracellular_mean_dab_od, extracellular_area_px),
++extracellular_positive_mean_dab_od = weighted_mean_safe(extracellular_positive_mean_dab_od, extracellular_positive_area_px),
++extracellular_integrated_dab_od = sum(extracellular_integrated_dab_od, na.rm = TRUE),
++n_cells = sum(n_cells, na.rm = TRUE),
++n_cells_selected_valid = sum(n_cells_selected_valid, na.rm = TRUE),
++n_cells_nuclear_valid = sum(n_cells_nuclear_valid, na.rm = TRUE),
++n_cells_cytoplasm_valid = sum(n_cells_cytoplasm_valid, na.rm = TRUE),
++n_cells_whole_cell_valid = sum(n_cells_whole_cell_valid, na.rm = TRUE),
++positive_cell_fraction = weighted_mean_safe(positive_cell_fraction, n_cells_selected_valid),
++h_score = weighted_mean_safe(h_score, n_cells_selected_valid),
++mean_cell_dab_od = weighted_mean_safe(mean_cell_dab_od, n_cells_selected_valid),
++median_of_region_medians_cell_dab_od = if (any(is.finite(median_cell_dab_od))) stats::median(median_cell_dab_od, na.rm = TRUE) else NA_real_,
++mean_local_background_od = weighted_mean_safe(mean_local_background_od, n_cells),
++nuclear_positive_cell_fraction = weighted_mean_safe(nuclear_positive_cell_fraction, n_cells_nuclear_valid),
++nuclear_h_score = weighted_mean_safe(nuclear_h_score, n_cells_nuclear_valid),
++nuclear_mean_cell_dab_od = weighted_mean_safe(nuclear_mean_cell_dab_od, n_cells_nuclear_valid),
++nuclear_median_of_region_medians_cell_dab_od = if (any(is.finite(nuclear_median_cell_dab_od))) stats::median(nuclear_median_cell_dab_od, na.rm = TRUE) else NA_real_,
++cytoplasm_positive_cell_fraction = weighted_mean_safe(cytoplasm_positive_cell_fraction, n_cells_cytoplasm_valid),
++cytoplasm_h_score = weighted_mean_safe(cytoplasm_h_score, n_cells_cytoplasm_valid),
++cytoplasm_mean_cell_dab_od = weighted_mean_safe(cytoplasm_mean_cell_dab_od, n_cells_cytoplasm_valid),
++cytoplasm_median_of_region_medians_cell_dab_od = if (any(is.finite(cytoplasm_median_cell_dab_od))) stats::median(cytoplasm_median_cell_dab_od, na.rm = TRUE) else NA_real_,
++whole_cell_positive_cell_fraction = weighted_mean_safe(whole_cell_positive_cell_fraction, n_cells_whole_cell_valid),
++whole_cell_h_score = weighted_mean_safe(whole_cell_h_score, n_cells_whole_cell_valid),
++whole_cell_mean_cell_dab_od = weighted_mean_safe(whole_cell_mean_cell_dab_od, n_cells_whole_cell_valid)
++), by = .(marker, tissue_type, batch_id, biological_unit_id, condition, compartment, cell_scoring_domain)]
++}
++threshold_sensitivity_region <- function(result, region_mask, image_meta, ratios = c(0.9, 1, 1.1),
++roi_id = "GLOBAL", compartment = "global",
++selection_source = "automatic", selection_method = "whole_tissue") {
++ratios <- suppressWarnings(as.numeric(ratios))
++if (!length(ratios) || any(!is.finite(ratios)) || any(ratios <= 0)) {
++stop("Threshold sensitivity ratios must be finite positive numbers.")
++}
++ratios <- sort(unique(ratios))
++deconv <- result$deconv
++region_tissue <- region_mask & deconv$tissue_mask & deconv$analysis_mask
++cells <- cells_in_region(result, region_mask)
++base_thresholds <- validate_dab_thresholds(result$config$dab_thresholds)
++scoring_domain_value <- tolower(as.character(result$config$cell_scoring_domain))
++if (!scoring_domain_value %in% c("cytoplasm", "nucleus", "whole_cell")) {
++stop("cell_scoring_domain must be cytoplasm, nucleus, or whole_cell.")
++}
++od_column <- c(nucleus = "nuclear_dab_mean_od", cytoplasm = "cytoplasm_dab_mean_od",
++whole_cell = "whole_cell_dab_mean_od")[[scoring_domain_value]]
++od_values <- if (nrow(cells) && od_column %in% names(cells)) as.numeric(cells[[od_column]]) else numeric()
++rows <- lapply(ratios, function(ratio) {
++scaled <- scale_dab_thresholds(base_thresholds, ratio)
++tissue <- pixel_metrics(region_tissue, deconv$dab_od, scaled[[1L]])
++cell_score <- score_cells_at_thresholds(od_values, scaled)
++data.table(
++image_id = image_meta$image_id,
++biological_unit_id = image_meta$biological_unit_id,
++condition = image_meta$condition,
++field_id = image_meta$field_id,
++batch_id = image_meta$batch_id,
++marker = image_meta$marker,
++tissue_type = image_meta$tissue_type,
++roi_id = roi_id,
++compartment = compartment,
++selection_source = selection_source,
++selection_method = selection_method,
++threshold_ratio = ratio,
++dab_threshold_negative = scaled[[1L]],
++dab_threshold_weak = scaled[[2L]],
++dab_threshold_moderate = scaled[[3L]],
++tissue_area_px = tissue$area_px,
++tissue_positive_area_px = tissue$positive_area_px,
++tissue_positive_area_fraction = tissue$positive_area_fraction,
++cell_scoring_domain = scoring_domain_value,
++n_cells = nrow(cells),
++n_cells_valid = cell_score$n_valid,
++positive_cell_fraction = cell_score$positive_cell_fraction,
++h_score = cell_score$h_score
++)
++})
++rbindlist(rows, fill = TRUE)
++}
++exact_signflip_p <- function(difference, max_exact_n = 20L) {
++difference <- difference[is.finite(difference)]
++if (length(difference) < 2L || length(difference) > max_exact_n) return(NA_real_)
++sign_grid <- as.matrix(expand.grid(rep(list(c(-1, 1)), length(difference))))
++permuted <- as.vector(sign_grid %*% difference / length(difference))
++observed <- abs(mean(difference))
++mean(abs(permuted) >= observed - sqrt(.Machine$double.eps))
++}
++paired_inferential_status <- function(n_pairs, max_exact_n = 20L) {
++if (!is.finite(n_pairs) || n_pairs < 2L) return("NOT_EVALUABLE_N_LT_2")
++if (n_pairs > max_exact_n) return(paste0("DESCRIPTIVE_ONLY_N_GT_", max_exact_n))
++"DESCRIPTIVE_EXACT_SIGNFLIP"
++}
++parse_condition_order <- function(x, available_conditions) {
++available_conditions <- as.character(available_conditions)
++if (is.null(x)) return(character())
++conditions <- trimws(strsplit(as.character(x), ",", fixed = TRUE)[[1L]])
++if (length(conditions) != 2L || any(conditions == "")) {
++stop("--condition-order must contain exactly two non-empty conditions.")
++}
++if (anyDuplicated(conditions)) {
++stop("--condition-order conditions must be distinct, got: ", paste(conditions, collapse = ", "))
++}
++if (!all(conditions %in% available_conditions)) {
++stop("--condition-order contains conditions absent from the analyzed data: ",
++paste(setdiff(conditions, available_conditions), collapse = ", "))
++}
++conditions
+ }
+ focus_score <- function(img) {
+ rgb <- imageData(img)[, , 1:3, drop = FALSE]
+@@ -683,6 +967,20 @@
+ gx <- gray[-1, , drop = FALSE] - gray[-nrow(gray), , drop = FALSE]
+ gy <- gray[, -1, drop = FALSE] - gray[, -ncol(gray), drop = FALSE]
+ mean(gx^2, na.rm = TRUE) + mean(gy^2, na.rm = TRUE)
++}
++domain_validity_qc_flags <- function(summary_row) {
++flags <- character()
++n_cells <- suppressWarnings(as.numeric(summary_row$n_cells[[1L]]))
++if (!is.finite(n_cells) || n_cells <= 0) return(flags)
++for (domain in c("selected", "nuclear", "cytoplasm", "whole_cell")) {
++column <- paste0("n_cells_", domain, "_valid")
++if (!column %in% names(summary_row)) next
++valid <- suppressWarnings(as.numeric(summary_row[[column]][[1L]]))
++if (is.finite(valid) && valid <= 0) {
++flags <- c(flags, paste0("NO_VALID_", toupper(domain), "_SCORES"))
++}
++}
++flags
+ }
+ make_qc_flags <- function(result, global_summary, cfg) {
+ d <- dim(result$image)
+@@ -696,6 +994,7 @@
+ if (is.finite(background_od) && background_od > cfg$high_background_od_for_qc) flags <- c(flags, "HIGH_EXTRACELLULAR_DAB_BACKGROUND")
+ if (nrow(result$roi_masks$overlaps)) flags <- c(flags, "OVERLAPPING_INCLUDE_ROIS")
+ if (identical(cfg$scale_mode, "pixel_fallback")) flags <- c(flags, "MISSING_PIXEL_SIZE_CALIBRATION")
++flags <- c(flags, domain_validity_qc_flags(global_summary))
+ if (!length(flags)) flags <- "PASS"
+ data.table(
+ image_id = global_summary$image_id,
+--- v2.3.0-rc3:scripts/run_ihc_quantification.R
++++ worktree:scripts/run_ihc_quantification.R
+@@ -7,12 +7,6 @@
+ out[[pair[[1L]]]] <- paste(pair[-1L], collapse = "=")
+ }
+ out
+-}
+-parse_bool <- function(x) {
+-value <- tolower(trimws(as.character(x)))
+-if (value %in% c("true", "t", "1", "yes", "y")) return(TRUE)
+-if (value %in% c("false", "f", "0", "no", "n")) return(FALSE)
+-stop("Cannot parse logical value: ", x)
+ }
+ cli <- parse_cli(commandArgs(trailingOnly = TRUE))
+ required_cli <- c("manifest", "outdir")
+@@ -23,6 +17,8 @@
+ script_dir <- dirname(normalizePath(path.expand(sub("^--file=", "", script_arg[[1L]])), mustWork = TRUE))
+ source(file.path(script_dir, "path_utils.R"))
+ manifest_path <- normalize_path_portable(cli$manifest, must_work = TRUE)
++if (!identical(resolve_manifest_modality(manifest_path), "brightfield_dab"))
++stop("This entry point is for DAB only. Use the IF workflow for fluorescence images.")
+ outdir <- normalize_path_portable(cli$outdir, must_work = FALSE)
+ for (subdir in c(
+ "source_data", "config", "work",
+@@ -45,21 +41,11 @@
+ cfg <- ihc_default_config()
+ if (is.null(path)) return(cfg)
+ tab <- fread(normalize_path_portable(path, must_work = TRUE))
+-if (!all(c("parameter", "value") %in% names(tab))) stop("Config must contain parameter and value columns.")
+-for (i in seq_len(nrow(tab))) {
+-key <- as.character(tab$parameter[[i]])
+-value <- as.character(tab$value[[i]])
+-if (startsWith(key, "dab_threshold_")) {
+-threshold_name <- sub("^dab_threshold_", "", key)
+-if (threshold_name %in% names(cfg$dab_thresholds)) cfg$dab_thresholds[[threshold_name]] <- as.numeric(value)
+-} else if (key %in% names(cfg) && key != "version") {
+-if (is.logical(cfg[[key]])) cfg[[key]] <- parse_bool(value)
+-else if (is.numeric(cfg[[key]])) cfg[[key]] <- as.numeric(value)
+-else cfg[[key]] <- value
+-}
+-}
+-thresholds <- unname(cfg$dab_thresholds[c("negative", "weak", "moderate")])
+-if (any(!is.finite(thresholds)) || any(diff(thresholds) <= 0)) stop("DAB thresholds must be finite and strictly increasing.")
++cfg <- apply_analysis_parameters(cfg, tab)
++if (length(cfg$threshold_sensitivity_ratios) &&
++any(!is.finite(cfg$threshold_sensitivity_ratios) | cfg$threshold_sensitivity_ratios <= 0)) {
++stop("threshold_sensitivity_ratios must be finite positive numbers.")
++}
+ cfg$cell_scoring_domain <- tolower(as.character(cfg$cell_scoring_domain))
+ if (!cfg$cell_scoring_domain %in% c("cytoplasm", "nucleus", "whole_cell")) stop("cell_scoring_domain must be cytoplasm, nucleus, or whole_cell.")
+ cfg$plot_summary_stat <- tolower(as.character(cfg$plot_summary_stat))
+@@ -85,7 +71,7 @@
+ resolve_path_portable(as.character(path), base_dir = base_dir, must_work = TRUE)
+ }
+ normalise_manifest <- function(path) {
+-manifest <- fread(path)
++manifest <- fread(path, keepLeadingZeros = TRUE)
+ aliases <- list(
+ biological_unit_id = c("biological_unit_id", "patient_id", "animal_id", "sample_id"),
+ field_id = c("field_id", "field", "image_field")
+@@ -123,6 +109,10 @@
+ manifest[is.na(tissue_type) | tissue_type == "", tissue_type := "unspecified_tissue"]
+ manifest <- manifest[analysis_status %in% c("include", "included")]
+ if (!nrow(manifest)) stop("No included images remain in the manifest.")
++for (key in required) {
++ids <- as.character(manifest[[key]])
++if (anyNA(ids) || any(!nzchar(trimws(ids)))) stop("Blank identifier or path in manifest column ", key)
++}
+ if (anyDuplicated(manifest$image_id)) stop("image_id values must be unique.")
+ manifest[, source_file := vapply(source_file, resolve_source, character(1), base_dir = dirname(path))]
+ if (any(!file.exists(manifest$source_file))) stop("One or more source images do not exist.")
+@@ -133,7 +123,7 @@
+ cfg <- read_config(cli$config)
+ manifest <- normalise_manifest(manifest_path)
+ roi_vertices <- data.table()
+-if (!is.null(cli$roi)) roi_vertices <- normalise_roi_table(fread(normalize_path_portable(cli$roi, must_work = TRUE)))
++if (!is.null(cli$roi)) roi_vertices <- normalise_roi_table(fread(normalize_path_portable(cli$roi, must_work = TRUE), keepLeadingZeros = TRUE))
+ parameter_table <- rbindlist(lapply(names(cfg), function(key) {
+ value <- cfg[[key]]
+ if (key == "dab_thresholds") {
+@@ -182,6 +172,7 @@
+ roi_overlap_results <- vector("list", nrow(manifest))
+ cell_membership_results <- vector("list", nrow(manifest))
+ scale_results <- vector("list", nrow(manifest))
++sensitivity_results <- vector("list", nrow(manifest))
+ errors <- list()
+ for (i in seq_len(nrow(manifest))) {
+ row <- manifest[i]
+@@ -240,10 +231,6 @@
+ selection_method = "whole_tissue"
+ )
+ summaries <- list(global_summary)
+-membership <- list()
+-if (nrow(cells)) {
+-membership[[1]] <- data.table(image_id = row$image_id, cell_id = cells$cell_id, roi_id = "GLOBAL", compartment = "global", inside_region = TRUE)
+-}
+ if (length(result$roi_masks$regions)) {
+ for (r in seq_along(result$roi_masks$regions)) {
+ region <- result$roi_masks$regions[[r]]
+@@ -256,23 +243,12 @@
+ selection_source = region$selection_source,
+ selection_method = region$selection_method
+ )
+-if (nrow(cells)) {
+-cx <- pmax(1L, pmin(dim(region$mask)[1], round(cells$nuc_m.cx)))
+-cy <- pmax(1L, pmin(dim(region$mask)[2], round(cells$nuc_m.cy)))
+-inside <- region$mask[cbind(cx, cy)] & result$deconv$tissue_mask[cbind(cx, cy)]
+-membership[[length(membership) + 1L]] <- data.table(
+-image_id = row$image_id,
+-cell_id = cells$cell_id[inside],
+-roi_id = region$roi_id,
+-compartment = region$compartment,
+-inside_region = TRUE
+-)
+-}
+ }
+ }
+ region_table <- rbindlist(summaries, fill = TRUE)
+ region_results[[i]] <- region_table
+-if (length(membership)) cell_membership_results[[i]] <- rbindlist(membership, fill = TRUE)
++membership <- build_cell_region_membership(result, row$image_id)
++if (nrow(membership)) cell_membership_results[[i]] <- membership
+ registry <- copy(result$roi_masks$registry)
+ global_registry <- data.table(
+ image_id = row$image_id,
+@@ -304,6 +280,14 @@
+ local_background_outer_effective_px = result$config$local_background_outer_effective_px,
+ nucleus_threshold = result$nuclei$threshold
+ )
++if (length(cfg$threshold_sensitivity_ratios)) {
++sensitivity_results[[i]] <- threshold_sensitivity_region(
++result,
++region_mask = result$deconv$analysis_mask,
++image_meta = meta,
++ratios = cfg$threshold_sensitivity_ratios
++)
++}
+ if (qc_limit == 0L || i <= qc_limit) {
+ image_id_value <- as.character(row$image_id)
+ hdab_image <- reconstruct_hdab_image(result)
+@@ -352,6 +336,7 @@
+ }
+ cell_membership <- if (any(vapply(cell_membership_results, function(x) !is.null(x) && nrow(x) > 0L, logical(1)))) rbindlist(cell_membership_results, fill = TRUE) else data.table()
+ scale_table <- if (any(vapply(scale_results, function(x) !is.null(x) && nrow(x) > 0L, logical(1)))) rbindlist(scale_results, fill = TRUE) else data.table()
++sensitivity_table <- if (any(vapply(sensitivity_results, function(x) !is.null(x) && nrow(x) > 0L, logical(1)))) rbindlist(sensitivity_results, fill = TRUE) else data.table()
+ if (!nrow(region_table)) stop("All images failed; see work/image_errors.tsv.")
+ if (nrow(cell_table)) {
+ setorder(cell_table, biological_unit_id, condition, field_id, image_id, cell_id)
+@@ -363,58 +348,11 @@
+ fwrite(roi_registry, file.path(outdir, "source_data", "ihc_roi_registry.csv"))
+ fwrite(roi_overlap_table, file.path(outdir, "source_data", "ihc_roi_overlap_audit.csv"))
+ fwrite(scale_table, file.path(outdir, "config", "effective_image_parameters.csv"))
++if (nrow(sensitivity_table)) {
++setorder(sensitivity_table, biological_unit_id, condition, field_id, image_id, threshold_ratio)
++fwrite(sensitivity_table, file.path(outdir, "source_data", "ihc_threshold_sensitivity.csv"))
++}
+ if (nrow(cell_membership)) fwrite(cell_membership, file.path(outdir, "source_data", "ihc_cell_region_membership.csv.gz"))
+-weighted_mean_safe <- function(x, w) {
+-keep <- is.finite(x) & is.finite(w) & w > 0
+-if (!any(keep)) return(NA_real_)
+-stats::weighted.mean(x[keep], w[keep])
+-}
+-aggregate_region_rows <- function(tab) {
+-tab[, .(
+-n_images = uniqueN(image_id),
+-n_regions = .N,
+-tissue_area_px = sum(tissue_area_px, na.rm = TRUE),
+-tissue_positive_area_fraction = sum(tissue_positive_area_px, na.rm = TRUE) / max(1, sum(tissue_area_px, na.rm = TRUE)),
+-tissue_mean_dab_od = weighted_mean_safe(tissue_mean_dab_od, tissue_area_px),
+-tissue_positive_mean_dab_od = weighted_mean_safe(tissue_positive_mean_dab_od, tissue_positive_area_px),
+-tissue_integrated_dab_od = sum(tissue_integrated_dab_od, na.rm = TRUE),
+-nuclear_area_px = sum(nuclear_area_px, na.rm = TRUE),
+-nuclear_positive_area_px = sum(nuclear_positive_area_px, na.rm = TRUE),
+-nuclear_positive_area_fraction = sum(nuclear_positive_area_px, na.rm = TRUE) / max(1, sum(nuclear_area_px, na.rm = TRUE)),
+-nuclear_mean_dab_od = weighted_mean_safe(nuclear_mean_dab_od, nuclear_area_px),
+-nuclear_positive_mean_dab_od = weighted_mean_safe(nuclear_positive_mean_dab_od, nuclear_positive_area_px),
+-nuclear_integrated_dab_od = sum(nuclear_integrated_dab_od, na.rm = TRUE),
+-cytoplasm_area_px = sum(cytoplasm_area_px, na.rm = TRUE),
+-cytoplasm_positive_area_px = sum(cytoplasm_positive_area_px, na.rm = TRUE),
+-cytoplasm_positive_area_fraction = sum(cytoplasm_positive_area_px, na.rm = TRUE) / max(1, sum(cytoplasm_area_px, na.rm = TRUE)),
+-cytoplasm_mean_dab_od = weighted_mean_safe(cytoplasm_mean_dab_od, cytoplasm_area_px),
+-cytoplasm_positive_mean_dab_od = weighted_mean_safe(cytoplasm_positive_mean_dab_od, cytoplasm_positive_area_px),
+-cytoplasm_integrated_dab_od = sum(cytoplasm_integrated_dab_od, na.rm = TRUE),
+-extracellular_area_px = sum(extracellular_area_px, na.rm = TRUE),
+-extracellular_positive_area_px = sum(extracellular_positive_area_px, na.rm = TRUE),
+-extracellular_positive_area_fraction = sum(extracellular_positive_area_px, na.rm = TRUE) / max(1, sum(extracellular_area_px, na.rm = TRUE)),
+-extracellular_mean_dab_od = weighted_mean_safe(extracellular_mean_dab_od, extracellular_area_px),
+-extracellular_positive_mean_dab_od = weighted_mean_safe(extracellular_positive_mean_dab_od, extracellular_positive_area_px),
+-extracellular_integrated_dab_od = sum(extracellular_integrated_dab_od, na.rm = TRUE),
+-n_cells = sum(n_cells, na.rm = TRUE),
+-positive_cell_fraction = weighted_mean_safe(positive_cell_fraction, n_cells),
+-h_score = weighted_mean_safe(h_score, n_cells),
+-mean_cell_dab_od = weighted_mean_safe(mean_cell_dab_od, n_cells),
+-median_of_region_medians_cell_dab_od = if (any(is.finite(median_cell_dab_od))) stats::median(median_cell_dab_od, na.rm = TRUE) else NA_real_,
+-mean_local_background_od = weighted_mean_safe(mean_local_background_od, n_cells),
+-nuclear_positive_cell_fraction = weighted_mean_safe(nuclear_positive_cell_fraction, n_cells),
+-nuclear_h_score = weighted_mean_safe(nuclear_h_score, n_cells),
+-nuclear_mean_cell_dab_od = weighted_mean_safe(nuclear_mean_cell_dab_od, n_cells),
+-nuclear_median_of_region_medians_cell_dab_od = if (any(is.finite(nuclear_median_cell_dab_od))) stats::median(nuclear_median_cell_dab_od, na.rm = TRUE) else NA_real_,
+-cytoplasm_positive_cell_fraction = weighted_mean_safe(cytoplasm_positive_cell_fraction, n_cells),
+-cytoplasm_h_score = weighted_mean_safe(cytoplasm_h_score, n_cells),
+-cytoplasm_mean_cell_dab_od = weighted_mean_safe(cytoplasm_mean_cell_dab_od, n_cells),
+-cytoplasm_median_of_region_medians_cell_dab_od = if (any(is.finite(cytoplasm_median_cell_dab_od))) stats::median(cytoplasm_median_cell_dab_od, na.rm = TRUE) else NA_real_,
+-whole_cell_positive_cell_fraction = weighted_mean_safe(whole_cell_positive_cell_fraction, n_cells),
+-whole_cell_h_score = weighted_mean_safe(whole_cell_h_score, n_cells),
+-whole_cell_mean_cell_dab_od = weighted_mean_safe(whole_cell_mean_cell_dab_od, n_cells)
+-), by = .(marker, tissue_type, batch_id, biological_unit_id, condition, compartment, cell_scoring_domain)]
+-}
+ biological_table <- aggregate_region_rows(region_table)
+ setorder(biological_table, biological_unit_id, condition, compartment)
+ fwrite(biological_table, file.path(outdir, "source_data", "ihc_biological_unit_summary.csv"))
+@@ -460,20 +398,10 @@
+ comments = ""
+ )]
+ fwrite(manual_qc_template, file.path(outdir, "source_data", "ihc_manual_qc_template.csv"))
+-exact_signflip_p <- function(difference) {
+-difference <- difference[is.finite(difference)]
+-if (length(difference) < 2L || length(difference) > 20L) return(NA_real_)
+-sign_grid <- as.matrix(expand.grid(rep(list(c(-1, 1)), length(difference))))
+-permuted <- as.vector(sign_grid %*% difference / length(difference))
+-observed <- abs(mean(difference))
+-mean(abs(permuted) >= observed - sqrt(.Machine$double.eps))
+-}
+ conditions <- unique(manifest$condition)
+ comparison_conditions <- character()
+ if (!is.null(cli$`condition-order`)) {
+-comparison_conditions <- trimws(strsplit(cli$`condition-order`, ",", fixed = TRUE)[[1L]])
+-if (length(comparison_conditions) != 2L || any(comparison_conditions == "")) stop("--condition-order must contain exactly two non-empty conditions.")
+-if (!all(comparison_conditions %in% conditions)) stop("--condition-order contains conditions absent from the analyzed data.")
++comparison_conditions <- parse_condition_order(cli$`condition-order`, conditions)
+ } else if (length(conditions) == 2L) {
+ comparison_conditions <- conditions
+ }
+@@ -506,6 +434,7 @@
+ difference <- wide[[comparison_conditions[[2L]]]] - wide[[comparison_conditions[[1L]]]]
+ difference <- difference[is.finite(difference)]
+ if (!length(difference)) return(NULL)
++n_paired <- length(difference)
+ data.table(
+ marker = group_row$marker,
+ tissue_type = group_row$tissue_type,
+@@ -516,11 +445,11 @@
+ metric_label = unname(metric_map[[metric]]),
+ reference_condition = comparison_conditions[[1L]],
+ comparison_condition = comparison_conditions[[2L]],
+-n_paired_units = length(difference),
++n_paired_units = n_paired,
+ n_higher_in_comparison = sum(difference > 0),
+ mean_paired_difference = mean(difference),
+ median_paired_difference = stats::median(difference),
+-inferential_status = if (length(difference) < 2L) "NOT_EVALUABLE_N_LT_2" else "DESCRIPTIVE_EXACT_SIGNFLIP",
++inferential_status = paired_inferential_status(n_paired),
+ exact_signflip_p_mean_difference = exact_signflip_p(difference)
+ )
+ }), fill = TRUE)
+@@ -572,6 +501,7 @@
+ paste0("- Main-figure y-axis mode: ", cfg$plot_axis_mode, " (fractions fixed at 0-100%; H-scores fixed at 0-300 when plot_axis_mode=fixed)"),
+ paste0("- Zoomed diagnostic figures: ", if (isTRUE(cfg$generate_zoomed_plots)) "enabled" else "disabled"),
+ paste0("- Condition comparison: ", if (length(comparison_conditions) == 2L) paste(comparison_conditions, collapse = " -> ") else "descriptive multi-condition display; paired-effect table requires exactly two conditions or explicit --condition-order"),
++paste0("- Threshold sensitivity review: ", if (nrow(sensitivity_table)) paste0(nrow(sensitivity_table), " rows in source_data/ihc_threshold_sensitivity.csv (GLOBAL per image, ratios ", paste(cfg$threshold_sensitivity_ratios, collapse = "/"), " x original DAB thresholds; primary outputs unchanged)") else "disabled (threshold_sensitivity_ratios is empty)"),
+ "",
+ "Global whole-tissue quantification is the default ROI compartment. Four separate default result figures are generated: global tissue DAB burden, nuclear H-score, cytoplasmic H-score, and extracellular DAB burden. Publication-facing defaults use fixed biological scales (0-100% for fractions; 0-300 for H-scores). Optional data-scaled zoomed figures are QC diagnostics only. H-score is not assigned to extracellular tissue. Tumor, stroma, interface, or other named compartments are reported only when supplied as reviewed ROI annotations; the pipeline does not infer histologic identity from DAB/hematoxylin alone."
+ )

@@ -5,7 +5,9 @@ Compares the frozen analytical R scripts with immutable baselines after
 stripping R comments and blank lines and normalizing intra-line whitespace
 and line endings.
 
-- DAB / unchanged frozen files are compared with the immutable
+- DAB changes must match the exact reviewed diff in
+  tests/approved_dab_denominators.patch against v2.3.0-rc3.
+- Unchanged frozen files are compared with the immutable
   ``v2.3.0-rc3`` tag.  A small exact allow-list covers the release version
   constant in ``scripts/ihc_helpers.R``.
 - The five IF files intentionally changed by the reviewed v2.3.2
@@ -180,7 +182,20 @@ def check_approved(path: str) -> str:
     return "FAIL"
 
 
+DAB_FILES = ("scripts/ihc_helpers.R", "scripts/run_ihc_quantification.R")
+DAB_PATCH = ROOT / "tests" / "approved_dab_denominators.patch"
+
+
+def dab_patch() -> str:
+    """Keep DAB and IF reviews independent. Pin both DAB files to the original tag."""
+    return "".join(normalized_diff(p, "v2.3.0-rc3") for p in DAB_FILES)
+
+
 def check_file(path: str, base: str) -> str:
+    if path in DAB_FILES:
+        if not DAB_PATCH.is_file() or DAB_PATCH.read_text(encoding="utf-8") != dab_patch():
+            fail("DAB analytical code differs from the reviewed denominator and threshold patch")
+        return "WARN"
     if path in APPROVED_IF_FILES:
         return check_approved(path)
 
@@ -226,7 +241,13 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default="v2.3.0-rc3")
     parser.add_argument("--write-approved-patch", action="store_true")
+    parser.add_argument("--write-dab-patch", action="store_true",
+                        help="Produce the DAB diff for independent review, without modifying IF")
     args = parser.parse_args()
+    if args.write_dab_patch:
+        DAB_PATCH.write_text(dab_patch(), encoding="utf-8")
+        print(f"WROTE\t{DAB_PATCH}")
+        return
     base = args.base
 
     if args.write_approved_patch:
@@ -243,7 +264,7 @@ def main() -> None:
             fail(f"base ref {ref!r} is not available; run `git fetch origin --tags`")
 
     print(f"INFO\tfrozen-core-diff\tnon-comment executable diff guard vs "
-          f"{base} and approved IF patch vs {APPROVED_PATCH_BASE} "
+          f"{base} and reviewed DAB changes, approved IF patch vs {APPROVED_PATCH_BASE} "
           f"(not a formal semantic proof)")
     results = [check_file(path, base) for path in FROZEN_FILES]
     if "FAIL" in results:

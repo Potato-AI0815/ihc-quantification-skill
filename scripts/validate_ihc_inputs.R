@@ -25,10 +25,19 @@ if (!is.null(local_lib)) {
 
 suppressPackageStartupMessages(library(data.table))
 manifest_path <- normalize_path_portable(cli$manifest, must_work = TRUE)
-manifest <- fread(manifest_path)
+manifest <- fread(manifest_path, keepLeadingZeros = TRUE)
 issues <- list()
 add_issue <- function(level, scope, id, issue, detail = "") {
   issues[[length(issues) + 1L]] <<- data.table(level = level, scope = scope, id = as.character(id), issue = issue, detail = detail)
+}
+
+write_report_and_exit <- function(result) {
+  out <- if (!is.null(cli$out)) normalize_path_portable(cli$out, must_work = FALSE) else file.path(dirname(manifest_path), "ihc_input_validation.tsv")
+  dir.create(dirname(out), recursive = TRUE, showWarnings = FALSE)
+  fwrite(result, out, sep = "\t")
+  cat("Validation report:", out, "\n")
+  cat("Errors:", result[level == "ERROR", .N], "Warnings:", result[level == "WARNING", .N], "\n")
+  if (result[level == "ERROR", .N] > 0L) quit(save = "no", status = 2L)
 }
 
 aliases <- list(
@@ -43,7 +52,16 @@ for (target in names(aliases)) {
   }
 }
 
-is_if_modality <- ("modality" %in% names(manifest) && any(tolower(trimws(manifest$modality)) %in% c("immunofluorescence", "if")))
+# Shared modality rule (the same path_utils.R function the router uses):
+# a missing or fully empty modality column defaults to legacy DAB, while
+# mixed, unknown or partially empty markers are recorded as an ERROR and
+# stop validation with exit code 2 before any modality-specific checks run.
+modality <- tryCatch(resolve_manifest_modality(manifest_path), error = function(e) e)
+if (inherits(modality, "error")) {
+  add_issue("ERROR", "manifest", "ALL", "INVALID_MODALITY_MARKERS", conditionMessage(modality))
+  write_report_and_exit(rbindlist(issues, fill = TRUE))
+}
+is_if_modality <- identical(modality, "immunofluorescence")
 
 if (is_if_modality) {
   required <- c("image_id", "biological_unit_id", "condition", "marker", "channel_name", "channel_role", "file_path")
@@ -104,7 +122,7 @@ if (!all(required %in% names(manifest))) {
   if (any(is.na(manifest$condition) | manifest$condition == "")) add_issue("ERROR", "manifest", "ALL", "MISSING_CONDITION")
 
   if (!is.null(cli$roi)) {
-    roi <- fread(normalize_path_portable(cli$roi, must_work = TRUE))
+    roi <- fread(normalize_path_portable(cli$roi, must_work = TRUE), keepLeadingZeros = TRUE)
     roi_required <- c("image_id", "roi_id", "vertex_order", "x", "y")
     for (nm in setdiff(roi_required, names(roi))) add_issue("ERROR", "roi", "ALL", "MISSING_ROI_COLUMN", nm)
     if (all(roi_required %in% names(roi))) {
@@ -159,9 +177,4 @@ if (!all(required %in% names(manifest))) {
   result <- if (length(issues)) rbindlist(issues, fill = TRUE) else data.table(level = "PASS", scope = "all", id = "ALL", issue = "INPUT_VALIDATION_PASS", detail = "")
 }
 
-out <- if (!is.null(cli$out)) normalize_path_portable(cli$out, must_work = FALSE) else file.path(dirname(manifest_path), "ihc_input_validation.tsv")
-dir.create(dirname(out), recursive = TRUE, showWarnings = FALSE)
-fwrite(result, out, sep = "\t")
-cat("Validation report:", out, "\n")
-cat("Errors:", result[level == "ERROR", .N], "Warnings:", result[level == "WARNING", .N], "\n")
-if (result[level == "ERROR", .N] > 0L) quit(status = 2L)
+write_report_and_exit(result)

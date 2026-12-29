@@ -69,5 +69,47 @@ if (!all(c("nuclear_h_score", "cytoplasm_h_score") %in% unique(paired$metric))) 
 if (!file.exists(file.path(outdir, "source_data", "ihc_manual_qc_template.csv"))) stop("Manual QC template is missing.")
 if (!file.exists(file.path(outdir, "source_data", "ihc_roi_overlap_audit.csv"))) stop("ROI overlap audit is missing.")
 
+# Membership detail reuses the same cells_in_region() rule as the region
+# summaries: per image/region, the number of detail rows (one per attributed
+# cell_id) must equal region_summary n_cells. Regions with zero qualifying
+# cells contribute no rows; NA or fabricated placeholder rows are not allowed.
+membership_path <- file.path(outdir, "source_data", "ihc_cell_region_membership.csv.gz")
+if (file.exists(membership_path)) {
+  # Base R reads gzip without optional R.utils.
+  membership <- as.data.table(utils::read.csv(membership_path, stringsAsFactors = FALSE,
+    colClasses = c(image_id = "character", roi_id = "character")))
+  if (anyDuplicated(membership[, .(image_id, roi_id, cell_id)]))
+    stop("Repeated assignment of a cell to the same region.")
+  if (any(is.na(membership$cell_id))) stop("Membership detail contains NA cell_id rows.")
+  attributed <- membership[, .N, by = .(image_id, roi_id)]
+  compared <- merge(region[, .(image_id, roi_id, n_cells)], attributed, by = c("image_id", "roi_id"), all = TRUE)
+  compared[is.na(N), N := 0L]
+  mismatched <- compared[is.na(n_cells) | N != n_cells]
+  if (nrow(mismatched)) {
+    stop("Membership row counts disagree with region_summary n_cells for: ",
+         paste(paste(mismatched$image_id, mismatched$roi_id, sep = "/"), collapse = ", "))
+  }
+} else if (any(region$n_cells > 0L)) {
+  stop("Membership detail is missing although region summaries report cells.")
+}
+cat("PASS: cell-region membership row counts match region_summary n_cells (zero-cell regions included).\n")
+
 cat("PASS: v2.2.2 synthetic smoke test output is complete.\n")
 cat("Images:", uniqueN(region$image_id), "Cells:", sum(biological[compartment == "global", n_cells], na.rm = TRUE), "Main figures:", nrow(fig_manifest), "\n")
+
+# Check the primary threshold against the independent GLOBAL summaries.
+sensitivity <- data.table::fread(file.path(outdir, "source_data", "ihc_threshold_sensitivity.csv"))
+regions <- data.table::fread(file.path(outdir, "source_data", "ihc_region_summary.csv"))
+baseline <- regions[roi_id == "GLOBAL"]
+stopifnot(nrow(baseline) > 0L, nrow(sensitivity) == 3L * nrow(baseline))
+for (k in seq_len(nrow(baseline))) {
+  image_key <- baseline$image_id[k]
+  sweep_rows <- sensitivity[image_id == image_key][order(threshold_ratio)]
+  stopifnot(isTRUE(all.equal(sweep_rows$threshold_ratio, c(0.9, 1, 1.1))))
+  for (metric in c("tissue_positive_area_fraction", "h_score")) {
+    values <- sweep_rows[[metric]]
+    stopifnot(isTRUE(all.equal(values[2L], baseline[[metric]][k], tolerance = 1e-8)),
+              all(is.na(values)) || all(diff(values) <= 1e-8))
+  }
+}
+cat("PASS: fixed-mask DAB sensitivity and primary estimate agreement.\n")
