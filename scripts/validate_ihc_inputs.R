@@ -15,7 +15,15 @@ parse_cli <- function(x) {
 cli <- parse_cli(commandArgs(trailingOnly = TRUE))
 script_arg <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
 if (length(script_arg) != 1L) stop("Run this tool with Rscript.")
-script_dir <- dirname(normalizePath(path.expand(sub("^--file=", "", script_arg[[1L]])), mustWork = TRUE))
+script_path <- path.expand(sub("^--file=", "", script_arg[[1L]]))
+# The Unix R front-end (scripts/R.sh) encodes spaces in --file= as ~+~ and
+# commandArgs() does not decode them. Restore the spaces (fixed mode) before
+# normalizePath(), but only when the literal path does not exist, so a real
+# file whose name contains ~+~ is preserved untouched.
+if (!file.exists(script_path) && grepl("~+~", script_path, fixed = TRUE)) {
+  script_path <- gsub("~+~", " ", script_path, fixed = TRUE)
+}
+script_dir <- dirname(normalizePath(script_path, mustWork = TRUE))
 source(file.path(script_dir, "path_utils.R"))
 if (is.null(cli$manifest)) stop("Required: --manifest=/path/manifest.csv [--roi=/path/roi.csv --out=/path/input_validation.tsv --local-lib=/path/Rlib]")
 local_lib <- normalize_optional_dir(cli$`local-lib`)
