@@ -15,6 +15,9 @@ script_arg <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
 if (length(script_arg) != 1L) stop("Run with Rscript, e.g. Rscript tests/test_domain_guards.R")
 test_dir <- dirname(normalizePath(path.expand(sub("^--file=", "", script_arg[[1L]])), mustWork = TRUE))
 root_dir <- dirname(test_dir)
+# setup-r may reset R_LIBS_USER after the job environment was configured.
+local_lib <- file.path(root_dir, "Rlib")
+if (dir.exists(local_lib)) .libPaths(c(normalizePath(local_lib), .libPaths()))
 source(file.path(root_dir, "scripts", "ihc_helpers.R"))
 
 suppressPackageStartupMessages(library(data.table))

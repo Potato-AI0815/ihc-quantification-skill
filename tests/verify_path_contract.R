@@ -21,6 +21,8 @@ script_arg <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
 if (length(script_arg) != 1L) stop("Run this test with Rscript.")
 script_dir <- dirname(normalizePath(path.expand(sub("^--file=", "", script_arg[[1L]])), mustWork = TRUE))
 root <- dirname(script_dir)
+local_lib <- file.path(root, "Rlib")
+if (dir.exists(local_lib)) .libPaths(c(normalizePath(local_lib), .libPaths()))
 source(file.path(root, "scripts", "path_utils.R"))
 
 rscript_bin <- file.path(R.home("bin"), if (.Platform$OS.type == "windows") "Rscript.exe" else "Rscript")
@@ -219,6 +221,7 @@ if (requireNamespace("data.table", quietly = TRUE)) {
   validate_script <- file.path(root, "scripts", "validate_ihc_inputs.R")
   run_validate <- function(manifest, out) {
     args <- c(validate_script, sprintf("--manifest=%s", manifest), sprintf("--out=%s", out))
+    if (dir.exists(local_lib)) args <- c(args, paste0("--local-lib=", local_lib))
     res <- tryCatch(
       suppressWarnings(system2(rscript_bin, args = shQuote(args), stdout = TRUE, stderr = TRUE)),
       error = function(e) structure(conditionMessage(e), status = 127L)
